@@ -1,6 +1,5 @@
 """GLM-5.3's local shared FFN and routed experts in the 261205 Ascend kernel."""
 import os
-from pathlib import Path
 
 import torch
 import torch.distributed as dist
@@ -76,12 +75,6 @@ class GlmAscendMegaMoE(DeepseekV2MoE):
         group = self.coordinator.device_group
         buffers = get_buffer(BUFFER_NAME, dict)
         if group not in buffers:
-            if not any(
-                (Path(path) / "glm_swiglu_limit_10.sha256").is_file()
-                for path in os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(os.pathsep)
-                if path
-            ):
-                raise RuntimeError("Load the GLM limit-10 MegaMoe vendor with ottxTool/950pr/common/env.sh")
             group._get_backend(torch.device("npu")).get_hccl_comm_name(
                 dist.get_rank(group), init_comm=True
             )

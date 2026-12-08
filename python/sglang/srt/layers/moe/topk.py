@@ -995,6 +995,7 @@ class TopK(BaseFusedOp):
         num_token_non_padded: Optional[torch.Tensor] = None,
         expert_location_dispatch_info: Optional[ExpertLocationDispatchInfo] = None,
         dynamic_expert_bias: Optional[torch.Tensor] = None,
+        mask_padded_weights: bool = True,
     ) -> TopKOutput:
         num_token_non_padded, expert_location_dispatch_info = (
             self._resolve_routing_inputs(
