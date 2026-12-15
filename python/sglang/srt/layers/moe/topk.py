@@ -969,7 +969,6 @@ class TopK(BaseFusedOp):
         num_token_non_padded: Optional[torch.Tensor] = None,
         expert_location_dispatch_info: Optional[ExpertLocationDispatchInfo] = None,
         dynamic_expert_bias: Optional[torch.Tensor] = None,
-        mask_padded_weights: bool = True,
     ) -> TopKOutput:
         num_token_non_padded, expert_location_dispatch_info = (
             self._resolve_routing_inputs(
@@ -995,7 +994,6 @@ class TopK(BaseFusedOp):
         num_token_non_padded: Optional[torch.Tensor] = None,
         expert_location_dispatch_info: Optional[ExpertLocationDispatchInfo] = None,
         dynamic_expert_bias: Optional[torch.Tensor] = None,
-        mask_padded_weights: bool = True,
     ) -> TopKOutput:
         num_token_non_padded, expert_location_dispatch_info = (
             self._resolve_routing_inputs(
@@ -1023,7 +1021,6 @@ class TopK(BaseFusedOp):
             num_token_non_padded=num_token_non_padded,
             expert_location_dispatch_info=expert_location_dispatch_info,
             layer_id=self.layer_id,
-            mask_padded_weights=mask_padded_weights,
         )
 
     def empty_topk_output(

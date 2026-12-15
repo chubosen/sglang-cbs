@@ -160,23 +160,6 @@ def cp_sequence_to_interleave_order(hidden_states, forward_batch, gathered_rows)
     )
 
 
-def cp_interleave_heads_all_to_all(rank_major_heads: torch.Tensor) -> torch.Tensor:
-    """Exchange [all CP rows, local head width] for [local CP rows, full width].
-
-    The caller shards heads over the same rank order as CP. Each destination
-    receives its padded rows from every source, in global head order.
-    """
-    group = get_parallel().attn_cp_group
-    size = group.world_size
-    rows, width = rank_major_heads.shape
-    local_rows = rows // size
-    send = rank_major_heads.reshape(size, local_rows, width).contiguous()
-    recv = torch.empty_like(send)
-    if local_rows:
-        group.all_to_all_single(recv, send)
-    return recv.transpose(0, 1).reshape(local_rows, size * width)
-
-
 class InterleaveCPStrategy(ContextParallelStrategy):
     name = "interleave"
     kind = ContextParallelStrategyKind.INTERLEAVE
@@ -190,10 +173,8 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         metadata = forward_batch.attn_cp_metadata
         if metadata.moe_local_token_count is None:
             lengths = metadata.per_rank_logical_token or metadata.per_rank_actual_token
-            # Fill on the device stream: copying a host scalar here drains the
-            # queue at the first routed layer of each prefill batch on Ascend.
-            metadata.moe_local_token_count = torch.full(
-                (), lengths[self.cp_rank],
+            metadata.moe_local_token_count = torch.tensor(
+                lengths[self.cp_rank],
                 dtype=torch.int32,
                 device=forward_batch.input_ids.device,
             )

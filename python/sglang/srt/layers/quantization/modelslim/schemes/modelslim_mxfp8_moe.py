@@ -111,5 +111,4 @@ class ModelSlimMXFP8MoEScheme(ModelSlimMoEScheme):
         """
         Delegate weight processing to the NPU kernel for the fixed weight group.
         """
-        if not getattr(layer, "use_glm_mega_moe_nd", False):
-            self.kernel.process_weights_after_loading(layer, self.weight_prefix)
+        self.kernel.process_weights_after_loading(layer, self.weight_prefix)
