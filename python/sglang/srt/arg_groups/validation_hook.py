@@ -21,6 +21,7 @@ from sglang.srt.arg_groups.choices import (
 )
 from sglang.srt.arg_groups.model_override_base import (
     ep_offset_joiner_of,
+    model_config_of,
     resolved_view,
     resolving_view,
 )
