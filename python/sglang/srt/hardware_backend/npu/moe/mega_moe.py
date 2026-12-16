@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
@@ -56,13 +54,6 @@ def _get_symm_buffer_xql(
 
     if dispatch_quant_mode != 4 or dispatch_quant_out_dtype != torch.float8_e4m3fn:
         raise ValueError("The GLM limit-10 provider requires E4M3 MXFP8 dispatch")
-    vendors = os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(os.pathsep)
-    if not any(
-        (Path(p) / "glm_swiglu_limit_10.sha256").is_file() for p in vendors if p
-    ):
-        raise RuntimeError(
-            "Load the GLM limit-10 MegaMoE vendor before starting SGLang"
-        )
     buffer = get_symm_buffer_for_mega_moe(
         group, dispatch_quant_mode=4, dispatch_quant_out_dtype=24, **kwargs
     )
