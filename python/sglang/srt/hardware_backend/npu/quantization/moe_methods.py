@@ -26,6 +26,7 @@ from sglang.srt.hardware_backend.npu.moe.matmul import (
 from sglang.srt.hardware_backend.npu.moe.mega_moe import (
     prepare_mega_moe_arch22_weights,
     release_mega_moe_stacked_weight,
+    use_mega_moe_xql,
 )
 from sglang.srt.hardware_backend.npu.moe.quant import HiddenStatesDynamicQuant
 from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
@@ -1333,11 +1334,11 @@ class NPUMXFP8MoEMethod(_NPUMoEMethodBase):
         # 0.3% noise floor, bit-identical outputs. Set
         # SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT to fall back to plain ND.
         # The XQL routed-expert kernel reads ND weights.
-        ascend_ops = getattr(getattr(layer, "dispatcher", None), "moe_ascend_ops_config", None)
+        ascend_ops = getattr(
+            getattr(layer, "dispatcher", None), "moe_ascend_ops_config", None
+        )
         if not (
-            envs.SGLANG_NPU_USE_MEGA_MOE_XQL.get()
-            and ascend_ops is not None
-            and ascend_ops.uses_fused_op
+            ascend_ops is not None and ascend_ops.uses_fused_op and use_mega_moe_xql()
         ):
             weight = npu_format_cast(weight)
 

@@ -8,7 +8,8 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn.functional as F
 
-from sglang.srt.runtime_context import get_buffer, get_resources
+from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_buffer, get_forward, get_resources
 from sglang.srt.utils.device import is_npu
 
 if is_npu():
@@ -22,6 +23,14 @@ if TYPE_CHECKING:
 _BUFFER_NAME = "ascend_ops_mega_moe"
 
 
+def use_mega_moe_xql() -> bool:
+    # The XQL provider does not accept shared expert weights.
+    return (
+        envs.SGLANG_NPU_USE_MEGA_MOE_XQL.get()
+        and not envs.SGLANG_ENABLE_NPU_MEGA_MOE_SHARED.get()
+    )
+
+
 def _mega_moe_ops():
     """Resolve (mega_moe, get_symm_buffer_for_mega_moe).
 
@@ -29,9 +38,7 @@ def _mega_moe_ops():
     built before that registration still ship the CANN provider bindings the
     public operator forwards to.
     """
-    from sglang.srt.environ import envs
-
-    if envs.SGLANG_NPU_USE_MEGA_MOE_XQL.get():
+    if use_mega_moe_xql():
         return _mega_moe_xql, _get_symm_buffer_xql
 
     try:
@@ -350,13 +357,23 @@ def run_mega_moe(
             f"on {'arch35' if is_arch35 else 'arch22'}"
         )
 
-    x, ids, weights, mask = _prepare_inputs(
-        x,
-        state.topk_ids,
-        state.topk_weights,
-        state.buffer_capacity,
-        is_arch35,
-    )
+    mega = get_forward().npu_mega_moe_forward if is_arch35 else None
+    if mega is not None and mega.shared_args is not None:
+        weight_types.update(mega.shared_args)
+    # Only bypass sanitization for the exact IDs finalized by the built-in
+    # NPU gate in this call. Empty ranks still need a dummy collective row.
+    if mega is not None and rows and mega.valid_ids is state.topk_ids:
+        x, ids, weights, mask = mega.prepare_inputs(
+            x, state.topk_ids, state.topk_weights
+        )
+    else:
+        x, ids, weights, mask = _prepare_inputs(
+            x,
+            state.topk_ids,
+            state.topk_weights,
+            state.buffer_capacity,
+            is_arch35,
+        )
     output, _ = mega_moe(
         x=x,
         topk_ids=ids,

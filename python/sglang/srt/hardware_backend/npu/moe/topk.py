@@ -20,6 +20,7 @@ from sglang.srt.layers.moe.topk import (
     select_experts,
 )
 from sglang.srt.layers.moe.utils import has_per_rank_fused_shared_slots
+from sglang.srt.runtime_context import get_exec, get_forward
 
 if TYPE_CHECKING:
     from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
@@ -89,6 +90,7 @@ def fused_topk_npu(
         or topk_config.scoring_func == "sigmoid"
         or num_token_non_padded is not None
     ):
+        mega = get_forward().npu_mega_moe_forward
         topk_weights, topk_ids, _ = moe_gating_top_k(
             x=router_logits.to(torch.float32),
             k=k_routed,
@@ -105,9 +107,11 @@ def fused_topk_npu(
             renorm=0 if topk_config.scoring_func == "sigmoid" else renormalize,
             # 1 for sigmoid, 0 for softmax
             norm_type=(0 if topk_config.scoring_func == "softmax" else 1),
+            # Apply the routed factor before MegaMoE adds the shared expert.
             routed_scaling_factor=(
                 topk_config.routed_scaling_factor
                 if topk_config.apply_routed_scaling_factor_on_output
+                or (mega is not None and mega.shared_args is not None)
                 else 1
             ),
             eps=float(1e-20),
@@ -216,12 +220,22 @@ def _finalize_topk_npu(
         topk_ids = routed_ids
     # NPU dispatch retains valid IDs; duplicating a padded row's routes onto
     # expert zero can exceed per-expert capacity in fused dispatch backends.
-    _zero_topk_weights_padded_region(topk_weights, num_token_non_padded)
+    mega = get_forward().npu_mega_moe_forward
+    fast_prep = mega is not None and mega.fast_prep
+    padding = None
+    if fast_prep:
+        mega.valid_ids = topk_ids
+        if num_token_non_padded is not None:
+            padding = mega.mask_weights(topk_weights, num_token_non_padded)
+    else:
+        _zero_topk_weights_padded_region(topk_weights, num_token_non_padded)
     recorder_ids = routed_ids
-    if num_token_non_padded is not None:
-        rows = torch.arange(topk_ids.shape[0], device=topk_ids.device)
-        recorder_ids = routed_ids.masked_fill(
-            (rows >= num_token_non_padded)[:, None], -1
-        )
+    if num_token_non_padded is not None and (
+        not fast_prep or get_exec().moe.expert_distribution_recorder_mode is not None
+    ):
+        if padding is None:
+            rows = torch.arange(topk_ids.shape[0], device=topk_ids.device)
+            padding = (rows >= num_token_non_padded)[:, None]
+        recorder_ids = routed_ids.masked_fill(padding, -1)
     get_global_expert_distribution_recorder().on_select_experts(topk_ids=recorder_ids)
     return StandardTopKOutput(topk_weights, topk_ids, router_logits)
