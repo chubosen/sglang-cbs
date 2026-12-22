@@ -290,19 +290,6 @@ logger = logging.getLogger(__name__)
 
 # One-time SGLANG_OPT_MOE_QUANT_ONCE engagement log (see _moe_quant_once_enabled).
 _moe_quant_once_logged = False
-
-# One dedicated shared-expert stream per device/process, reused across layers
-# and the target/draft models. Create it before graph capture.
-_npu_shared_expert_streams = {}
-
-
-def _get_npu_shared_expert_stream():
-    device = torch.npu.current_device()
-    if device not in _npu_shared_expert_streams:
-        _npu_shared_expert_streams[device] = torch.npu.Stream(device=device)
-    return _npu_shared_expert_streams[device]
-
-
 _is_sail = is_sail()
 
 _enable_pcg_dsv2_dual_stream = (
@@ -1060,17 +1047,6 @@ class DeepseekV2MoE(nn.Module):
         # SGLANG_OPT_MOE_QUANT_ONCE eligibility, resolved lazily on first
         # forward (weights and runner are final by then). None = undecided.
         self._moe_quant_once: Optional[bool] = None
-        self._npu_shared_expert_functional_input: Optional[bool] = None
-
-        self.npu_shared_expert_stream = (
-            _get_npu_shared_expert_stream()
-            if (
-                _is_npu
-                and getattr(config, "model_type", None) == "glm5_next_text"
-                and envs.SGLANG_NPU_SHARED_EXPERT_STREAM.get()
-            )
-            else None
-        )
 
         if get_moe_runner_backend().is_gluon():
             if getattr(config, "model_type", None) != "glm_moe_dsa":
@@ -1183,18 +1159,7 @@ class DeepseekV2MoE(nn.Module):
         if use_vision_topk and _is_hip:
             use_vision_topk = _hip_moe.batch_has_images(forward_batch)
         if not self._enable_a2a_moe:
-            if self._can_npu_shared_expert_stream(hidden_states, skip_shared_experts):
-                return self.forward_npu_shared_stream(
-                    hidden_states,
-                    gemm_output_zero_allocator,
-                    input_ids,
-                    input_ids_global=input_ids_global,
-                    skip_shared_experts=skip_shared_experts,
-                    use_vision_topk=use_vision_topk,
-                    return_moe_output=return_moe_output,
-                    leave_output_sum=leave_output_sum,
-                )
-            elif self._can_dual_stream_graph(hidden_states):
+            if self._can_dual_stream_graph(hidden_states):
                 fwd = get_forward()
                 if leave_output_sum:
                     routed, shared = dsv4_flashinfer_moe_dual_stream_outputs(
@@ -1516,74 +1481,6 @@ class DeepseekV2MoE(nn.Module):
             final_hidden_states += shared_output
         return final_hidden_states
 
-    def _npu_shared_expert_input_is_read_only(self):
-        if self._npu_shared_expert_functional_input is None:
-            from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
-                NPUMXFP8MoEMethod,
-            )
-            from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
-            from sglang.srt.layers.quantization.modelslim.modelslim import (
-                ModelSlimFusedMoEMethod,
-            )
-
-            experts = self.experts
-            # `inplace` is only a suggestion for this verified functional
-            # Ascend path. Keep its original value: GLM also uses the flag to
-            # choose an outer output-buffer policy. Other inplace runners must
-            # fall back rather than race the shared expert's input read.
-            self._npu_shared_expert_functional_input = (
-                not experts.moe_runner_config.inplace
-                or (
-                    type(experts) is FusedMoE
-                    and type(experts.quant_method) is ModelSlimFusedMoEMethod
-                    and experts.runner_backend.is_ascend()
-                    and type(experts.w13_kernel) is NPUMXFP8MoEMethod
-                    and type(experts.w2_kernel) is NPUMXFP8MoEMethod
-                    and type(experts.dispatcher) is StandardDispatcher
-                    and not experts.dispatcher.fp4_allgather
-                )
-            )
-        return self._npu_shared_expert_functional_input
-
-    def _can_npu_shared_expert_stream(self, hidden_states, skip_shared_experts=False):
-        return (
-            self.npu_shared_expert_stream is not None
-            and self.shared_experts is not None
-            and self.num_fused_shared_experts == 0
-            and hidden_states.shape[0] > 0
-            and not skip_shared_experts
-            and not self._enable_a2a_moe
-            and not self._fuse_shared_experts_inside_sbo
-            and self._npu_shared_expert_input_is_read_only()
-        )
-
-    def forward_npu_shared_stream(
-        self,
-        hidden_states: torch.Tensor,
-        gemm_output_zero_allocator: BumpAllocator = None,
-        input_ids: Optional[torch.Tensor] = None,
-        input_ids_global: Optional[torch.Tensor] = None,
-        skip_shared_experts: bool = False,
-        use_vision_topk: bool = False,
-        return_moe_output: bool = False,
-        leave_output_sum: bool = False,
-    ) -> Union[torch.Tensor, MoEOutput]:
-        return self.forward_normal(
-            hidden_states,
-            gemm_output_zero_allocator,
-            input_ids,
-            input_ids_global=input_ids_global,
-            skip_shared_experts=skip_shared_experts,
-            use_vision_topk=use_vision_topk,
-            return_moe_output=return_moe_output,
-            leave_output_sum=leave_output_sum,
-            _shared_stream=(
-                self.npu_shared_expert_stream
-                if self._can_npu_shared_expert_stream(hidden_states, skip_shared_experts)
-                else None
-            ),
-        )
-
     def forward_normal(
         self,
         hidden_states: torch.Tensor,
@@ -1594,7 +1491,6 @@ class DeepseekV2MoE(nn.Module):
         use_vision_topk: bool = False,
         return_moe_output: bool = False,
         leave_output_sum: bool = False,
-        _shared_stream=None,
     ) -> Union[torch.Tensor, MoEOutput]:
         if self.shared_experts is not None and use_intel_amx_backend(
             self.shared_experts.gate_up_proj
@@ -1613,23 +1509,10 @@ class DeepseekV2MoE(nn.Module):
                 if skip_shared_experts
                 else self._maybe_quant_moe_input_once(hidden_states)
             )
-            if _shared_stream is not None:
-                current_stream = torch.npu.current_stream()
-                # Fork before routing: no routed kernel is a dependency of the
-                # shared branch. Both eager and NPU Graph keep the same DAG.
-                _shared_stream.wait_stream(current_stream)
-                with torch.npu.stream(_shared_stream):
-                    shared_output = self._forward_shared_experts(
-                        hidden_states,
-                        gemm_output_zero_allocator,
-                        pre_quant_input=pre_quant_input,
-                    )
-                hidden_states.record_stream(_shared_stream)
             if (
                 not defer_shared
                 and not self._fuse_shared_experts_inside_sbo
                 and not skip_shared_experts
-                and _shared_stream is None
             ):
                 shared_output = self._forward_shared_experts(
                     hidden_states,
@@ -1709,19 +1592,12 @@ class DeepseekV2MoE(nn.Module):
             and hidden_states.shape[0] > 0
             and not self._fuse_shared_experts_inside_sbo
             and not skip_shared_experts
-            and _shared_stream is None
         ):
             shared_output = self._forward_shared_experts(
                 hidden_states,
                 gemm_output_zero_allocator,
                 pre_quant_input=pre_quant_input,
             )
-
-        if _shared_stream is not None:
-            # Join only at the first consumer, after routing and routed scaling.
-            # These are device-side event waits, never host synchronization.
-            current_stream.wait_stream(_shared_stream)
-            shared_output.record_stream(current_stream)
 
         if return_moe_output or leave_output_sum:
             return MoEOutput(
